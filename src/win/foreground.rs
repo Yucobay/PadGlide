@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, WS_CAPTION,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, WS_CAPTION,
 };
 use windows::core::{BOOL, Error, PCWSTR, PWSTR};
 
@@ -111,6 +111,9 @@ pub fn foreground_window() -> Option<ForegroundWindow> {
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
 
+    // SAFETY: `IsZoomed` only reads the state of the window.
+    let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+
     // SAFETY: `GetShellWindow` and `GetDesktopWindow` take no pointers and return `HWND` handles.
     let (shell, desktop) = unsafe { (GetShellWindow(), GetDesktopWindow()) };
     let is_desktop = hwnd == shell
@@ -122,6 +125,7 @@ pub fn foreground_window() -> Option<ForegroundWindow> {
         area,
         monitor,
         has_caption,
+        is_maximized,
         is_desktop,
     })
 }

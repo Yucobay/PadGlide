@@ -113,6 +113,9 @@ impl WorkerState {
                 });
             }
             WorkerMsg::Watch(on) => {
+                if !on {
+                    self.pending_check = None;
+                }
                 self.watching = on;
                 self.non_editable_streak = 0;
                 self.next_watch = on.then(|| Instant::now() + WATCH_INTERVAL);

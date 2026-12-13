@@ -33,6 +33,14 @@ fn settings_path() -> PathBuf {
     base.join("PadGlide").join("settings.toml")
 }
 
+fn notepad_path() -> PathBuf {
+    let root = env::var_os("SystemRoot")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("notepad.exe")
+}
+
 fn current_exe_name() -> Option<String> {
     env::current_exe().ok().and_then(|path| {
         path.file_name()
@@ -111,6 +119,24 @@ fn set_user_pause(
     }
 }
 
+fn should_log_command(cmd: &Command, keyboard_open: bool) -> bool {
+    if matches!(cmd, Command::MovePointer { .. } | Command::Scroll { .. }) {
+        return false;
+    }
+    if keyboard_open
+        && matches!(
+            cmd,
+            Command::KeyboardMove(_)
+                | Command::KeyboardSelect
+                | Command::Backspace
+                | Command::Enter
+        )
+    {
+        return false;
+    }
+    true
+}
+
 fn main() {
     // SAFETY: Called once at startup before any screen metrics or cursor queries.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -166,6 +192,8 @@ fn main() {
     let debug = env::var_os("PADGLIDE_DEBUG").is_some();
     let self_exe = current_exe_name();
     let mut last_pressed = Default::default();
+    let mut game_pause_exe: Option<String> = None;
+    let mut resumed_exe: Option<String> = None;
 
     'main_loop: loop {
         let now = Instant::now();
@@ -186,7 +214,9 @@ fn main() {
 
         let pressed = pad.as_ref().map(|p| p.pressed.clone()).unwrap_or_default();
         if debug && pressed != last_pressed {
-            println!("Buttons: {pressed:?}");
+            if !context.keyboard_open {
+                println!("Buttons: {pressed:?}");
+            }
             last_pressed = pressed;
         }
 
@@ -197,17 +227,34 @@ fn main() {
                     .as_deref()
                     .is_some_and(|exe| fg.exe.eq_ignore_ascii_case(exe))
             {
-                let paused_by_game = rules::is_game(&fg, &game_settings);
+                let is_resumed_exe = resumed_exe
+                    .as_deref()
+                    .is_some_and(|exe| fg.exe.eq_ignore_ascii_case(exe));
+                let paused_by_game = !is_resumed_exe && rules::is_game(&fg, &game_settings);
+                if paused_by_game {
+                    if fg.exe.is_empty() {
+                        game_pause_exe = None;
+                    } else if game_pause_exe.as_deref() != Some(fg.exe.as_str()) {
+                        game_pause_exe = Some(fg.exe.clone());
+                    }
+                } else {
+                    game_pause_exe = None;
+                }
                 if paused_by_game != context.paused_by_game {
                     context.paused_by_game = paused_by_game;
                     if paused_by_game {
                         close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
                     }
                     if debug {
-                        println!(
-                            "Game pause: {}",
-                            if paused_by_game { "on" } else { "off" }
-                        );
+                        if paused_by_game {
+                            if fg.exe.is_empty() {
+                                println!("Game pause: on");
+                            } else {
+                                println!("Game pause: on ({})", fg.exe);
+                            }
+                        } else {
+                            println!("Game pause: off");
+                        }
                     }
                 }
             }
@@ -217,6 +264,14 @@ fn main() {
             match event {
                 TrayEvent::TogglePause => {
                     let pause = !(context.paused_by_user || context.paused_by_game);
+                    if context.paused_by_game {
+                        context.paused_by_game = false;
+                        if let Some(exe) = game_pause_exe.take() {
+                            resumed_exe = Some(exe);
+                        }
+                    } else if pause {
+                        resumed_exe = None;
+                    }
                     set_user_pause(
                         pause,
                         &mut context,
@@ -226,7 +281,7 @@ fn main() {
                     );
                 }
                 TrayEvent::OpenSettings => {
-                    if let Err(err) = process::Command::new("notepad.exe")
+                    if let Err(err) = process::Command::new(notepad_path())
                         .arg(&settings_path)
                         .spawn()
                     {
@@ -243,7 +298,7 @@ fn main() {
             match event {
                 FocusEvent::Open(info) => {
                     let paused = context.paused_by_user || context.paused_by_game;
-                    if !paused && let Some(win) = keyboard_window.as_mut() {
+                    if connected && !paused && let Some(win) = keyboard_window.as_mut() {
                         let was_open = context.keyboard_open;
                         keyboard = Keyboard::new();
                         win.show(info.area, &keyboard);
@@ -261,13 +316,17 @@ fn main() {
         }
 
         for cmd in engine.step(pad.as_ref(), &context, dt) {
-            if debug && !matches!(cmd, Command::MovePointer { .. } | Command::Scroll { .. }) {
+            if debug && should_log_command(&cmd, context.keyboard_open) {
                 println!("Command: {cmd:?}");
             }
             match cmd {
                 Command::TogglePause => {
+                    let pause = !context.paused_by_user;
+                    if pause {
+                        resumed_exe = None;
+                    }
                     set_user_pause(
-                        !context.paused_by_user,
+                        pause,
                         &mut context,
                         &focus,
                         keyboard_window.as_mut(),
@@ -309,7 +368,12 @@ fn main() {
         tray.set_state(tray_state);
 
         if let Some(win) = keyboard_window.as_mut() {
+            let can_apply =
+                context.keyboard_open && !(context.paused_by_user || context.paused_by_game);
             for (row, col) in win.pump() {
+                if !can_apply {
+                    continue;
+                }
                 let output = keyboard.press(row, col);
                 apply_keyboard_output(output, &mut input_error_reported);
                 win.redraw(&keyboard);
@@ -320,7 +384,7 @@ fn main() {
     }
 
     for cmd in engine.step(None, &context, 0.0) {
-        if debug && !matches!(cmd, Command::MovePointer { .. } | Command::Scroll { .. }) {
+        if debug && should_log_command(&cmd, context.keyboard_open) {
             println!("Command: {cmd:?}");
         }
         report_input(input::apply(&cmd), &mut input_error_reported);

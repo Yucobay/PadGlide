@@ -7,6 +7,7 @@ pub struct ForegroundWindow {
     pub area: Rect,
     pub monitor: Rect,
     pub has_caption: bool,
+    pub is_maximized: bool,
     pub is_desktop: bool,
 }
 
@@ -28,7 +29,7 @@ pub fn is_game(window: &ForegroundWindow, settings: &Settings) -> bool {
     {
         return false;
     }
-    !window.has_caption
+    !(window.has_caption && window.is_maximized)
         && window.monitor.width() > 0
         && window.monitor.height() > 0
         && window.area.left <= window.monitor.left
@@ -68,6 +69,7 @@ mod tests {
             area: monitor(),
             monitor: monitor(),
             has_caption: false,
+            is_maximized: false,
             is_desktop: false,
         };
         assert!(is_game(&win, &settings));
@@ -86,9 +88,26 @@ mod tests {
             },
             monitor: monitor(),
             has_caption: true,
+            is_maximized: true,
             is_desktop: false,
         };
         assert!(!is_game(&win, &settings));
+    }
+
+    #[test]
+    fn a_title_bar_only_excludes_maximized_windows() {
+        let settings = Settings::default();
+        let mut win = ForegroundWindow {
+            exe: "program.exe".into(),
+            area: monitor(),
+            monitor: monitor(),
+            has_caption: true,
+            is_maximized: true,
+            is_desktop: false,
+        };
+        assert!(!is_game(&win, &settings));
+        win.is_maximized = false;
+        assert!(is_game(&win, &settings));
     }
 
     #[test]
@@ -99,6 +118,7 @@ mod tests {
             area: monitor(),
             monitor: monitor(),
             has_caption: false,
+            is_maximized: false,
             is_desktop: false,
         };
         assert!(!is_game(&win, &settings));
@@ -118,6 +138,7 @@ mod tests {
             },
             monitor: monitor(),
             has_caption: true,
+            is_maximized: true,
             is_desktop: false,
         };
         assert!(is_game(&win, &settings));
@@ -131,6 +152,7 @@ mod tests {
             area: monitor(),
             monitor: monitor(),
             has_caption: false,
+            is_maximized: false,
             is_desktop: true,
         };
         assert!(!is_game(&win, &settings));

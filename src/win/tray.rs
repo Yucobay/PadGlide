@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU,
-    ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    ICONINFO, IsWindow, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
@@ -412,6 +412,11 @@ fn run_tray_thread(
             let _ = DispatchMessageW(&msg);
         }
     }
+    // SAFETY: `hwnd` was created on this thread; it must not outlive `thread_state`.
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        // SAFETY: `hwnd` is still alive and belongs to this thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -467,6 +472,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             let menu_open = {
                 let mut st = cell.borrow_mut();
+                let _ = st.event_tx.send(TrayEvent::Exit);
                 st.shutting_down = true;
                 st.menu_open
             };
