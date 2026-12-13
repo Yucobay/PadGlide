@@ -47,6 +47,8 @@ fn main() {
     let mut last_tick = Instant::now();
     let mut was_connected = false;
     let mut input_error_reported = false;
+    let debug = env::var_os("PADGLIDE_DEBUG").is_some();
+    let mut last_pressed = Default::default();
 
     loop {
         let now = Instant::now();
@@ -64,7 +66,16 @@ fn main() {
             was_connected = connected;
         }
 
+        let pressed = pad.as_ref().map(|p| p.pressed.clone()).unwrap_or_default();
+        if debug && pressed != last_pressed {
+            println!("Buttons: {pressed:?}");
+            last_pressed = pressed;
+        }
+
         for cmd in engine.step(pad.as_ref(), &context, dt) {
+            if debug && !matches!(cmd, Command::MovePointer { .. } | Command::Scroll { .. }) {
+                println!("Command: {cmd:?}");
+            }
             match cmd {
                 Command::TogglePause => {
                     context.paused_by_user = !context.paused_by_user;
