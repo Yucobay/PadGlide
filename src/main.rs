@@ -10,8 +10,11 @@ use windows::Win32::UI::HiDpi::{
 
 use padglide::gamepad::Gamepads;
 use padglide::logic::engine::{Command, Context, Engine};
+use padglide::logic::keyboard::{Keyboard, Output};
 use padglide::settings;
+use padglide::win::focus::{FocusEvent, FocusWatcher};
 use padglide::win::input;
+use padglide::win::keyboard_window::KeyboardWindow;
 
 const LOOP_SLEEP: Duration = Duration::from_millis(8);
 
@@ -20,6 +23,44 @@ fn settings_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("PadGlide").join("settings.toml")
+}
+
+fn report_input(result: Result<(), String>, input_error_reported: &mut bool) {
+    match result {
+        Ok(()) => *input_error_reported = false,
+        Err(err) if !*input_error_reported => {
+            eprintln!("Input error: {err}");
+            *input_error_reported = true;
+        }
+        Err(_) => {}
+    }
+}
+
+fn apply_keyboard_output(output: Output, input_error_reported: &mut bool) {
+    let result = match output {
+        Output::Character(ch) => input::type_character(ch),
+        Output::Backspace => input::apply(&Command::Backspace),
+        Output::Enter => input::apply(&Command::Enter),
+        Output::None => return,
+    };
+    report_input(result, input_error_reported);
+}
+
+fn close_keyboard(
+    context: &mut Context,
+    focus: &FocusWatcher,
+    keyboard_window: Option<&mut KeyboardWindow>,
+    debug: bool,
+) {
+    let was_open = context.keyboard_open;
+    if let Some(win) = keyboard_window {
+        win.hide();
+    }
+    context.keyboard_open = false;
+    focus.set_watching(false);
+    if debug && was_open {
+        println!("Keyboard: closed");
+    }
 }
 
 fn main() {
@@ -38,6 +79,16 @@ fn main() {
             process::exit(1);
         }
     };
+
+    let focus = FocusWatcher::start();
+    let mut keyboard_window = match KeyboardWindow::new() {
+        Ok(win) => Some(win),
+        Err(err) => {
+            eprintln!("Failed to create keyboard window: {err}");
+            None
+        }
+    };
+    let mut keyboard = Keyboard::new();
 
     let mut engine = Engine::new(settings);
     let mut context = Context::default();
@@ -62,6 +113,7 @@ fn main() {
                 println!("Gamepad connected");
             } else {
                 println!("Gamepad disconnected");
+                close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
             }
             was_connected = connected;
         }
@@ -70,6 +122,27 @@ fn main() {
         if debug && pressed != last_pressed {
             println!("Buttons: {pressed:?}");
             last_pressed = pressed;
+        }
+
+        while let Some(event) = focus.poll() {
+            match event {
+                FocusEvent::Open(info) => {
+                    let paused = context.paused_by_user || context.paused_by_game;
+                    if !paused && let Some(win) = keyboard_window.as_mut() {
+                        let was_open = context.keyboard_open;
+                        keyboard = Keyboard::new();
+                        win.show(info.area, &keyboard);
+                        context.keyboard_open = true;
+                        focus.set_watching(true);
+                        if debug && !was_open {
+                            println!("Keyboard: open");
+                        }
+                    }
+                }
+                FocusEvent::Left => {
+                    close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
+                }
+            }
         }
 
         for cmd in engine.step(pad.as_ref(), &context, dt) {
@@ -81,22 +154,41 @@ fn main() {
                     context.paused_by_user = !context.paused_by_user;
                     if context.paused_by_user {
                         println!("Paused");
+                        close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
                     } else {
                         println!("Resumed");
                     }
                 }
-                Command::CheckTextField
-                | Command::KeyboardMove(_)
-                | Command::KeyboardSelect
-                | Command::KeyboardClose => {}
-                other => match input::apply(&other) {
-                    Ok(()) => input_error_reported = false,
-                    Err(err) if !input_error_reported => {
-                        eprintln!("Input error: {err}");
-                        input_error_reported = true;
+                Command::CheckTextField => {
+                    if let Some(pos) = input::cursor_position() {
+                        focus.request_check(pos);
                     }
-                    Err(_) => {}
-                },
+                }
+                Command::KeyboardMove(dir) => {
+                    if let Some(win) = keyboard_window.as_mut() {
+                        keyboard.move_selection(dir);
+                        win.redraw(&keyboard);
+                    }
+                }
+                Command::KeyboardSelect => {
+                    if let Some(win) = keyboard_window.as_mut() {
+                        let output = keyboard.select();
+                        apply_keyboard_output(output, &mut input_error_reported);
+                        win.redraw(&keyboard);
+                    }
+                }
+                Command::KeyboardClose => {
+                    close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
+                }
+                other => report_input(input::apply(&other), &mut input_error_reported),
+            }
+        }
+
+        if let Some(win) = keyboard_window.as_mut() {
+            for (row, col) in win.pump() {
+                let output = keyboard.press(row, col);
+                apply_keyboard_output(output, &mut input_error_reported);
+                win.redraw(&keyboard);
             }
         }
 
