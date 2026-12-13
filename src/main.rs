@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::env;
 use std::path::PathBuf;
 use std::process;
@@ -7,22 +9,52 @@ use std::time::{Duration, Instant};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::PCWSTR;
 
 use padglide::gamepad::Gamepads;
 use padglide::logic::engine::{Command, Context, Engine};
 use padglide::logic::keyboard::{Keyboard, Output};
+use padglide::logic::rules;
 use padglide::settings;
 use padglide::win::focus::{FocusEvent, FocusWatcher};
+use padglide::win::foreground::{SingleInstance, foreground_window};
 use padglide::win::input;
 use padglide::win::keyboard_window::KeyboardWindow;
+use padglide::win::tray::{Tray, TrayEvent, TrayState};
 
 const LOOP_SLEEP: Duration = Duration::from_millis(8);
+const FOREGROUND_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 fn settings_path() -> PathBuf {
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("PadGlide").join("settings.toml")
+}
+
+fn current_exe_name() -> Option<String> {
+    env::current_exe().ok().and_then(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    })
+}
+
+fn fatal(message: &str) -> ! {
+    eprintln!("{message}");
+    let wide_message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let wide_title: Vec<u16> = "PadGlide".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide_message` and `wide_title` are valid null-terminated UTF-16 strings for this call.
+    let _ = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_message.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        )
+    };
+    process::exit(1);
 }
 
 fn report_input(result: Result<(), String>, input_error_reported: &mut bool) {
@@ -63,22 +95,53 @@ fn close_keyboard(
     }
 }
 
+fn set_user_pause(
+    paused: bool,
+    context: &mut Context,
+    focus: &FocusWatcher,
+    keyboard_window: Option<&mut KeyboardWindow>,
+    debug: bool,
+) {
+    context.paused_by_user = paused;
+    if paused {
+        println!("Paused");
+        close_keyboard(context, focus, keyboard_window, debug);
+    } else {
+        println!("Resumed");
+    }
+}
+
 fn main() {
     // SAFETY: Called once at startup before any screen metrics or cursor queries.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 
-    let (settings, warning) = settings::load(&settings_path());
-    if let Some(warning) = warning {
+    let _instance_guard = match SingleInstance::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            println!("PadGlide is already running");
+            return;
+        }
+        Err(err) => fatal(&format!("Failed to initialize single-instance guard: {err}")),
+    };
+
+    let settings_path = settings_path();
+    let (settings, warning) = settings::load(&settings_path);
+    if let Some(warning) = &warning {
         eprintln!("Settings warning: {warning}");
     }
 
     let mut gamepads = match Gamepads::open() {
         Ok(gamepads) => gamepads,
-        Err(err) => {
-            eprintln!("Failed to initialize gamepads: {err}");
-            process::exit(1);
-        }
+        Err(err) => fatal(&format!("Failed to initialize gamepads: {err}")),
     };
+
+    let mut tray = match Tray::new() {
+        Ok(tray) => tray,
+        Err(err) => fatal(&format!("Failed to create tray icon: {err}")),
+    };
+    if let Some(warning) = warning {
+        tray.notify(&format!("Settings warning: {warning}"));
+    }
 
     let focus = FocusWatcher::start();
     let mut keyboard_window = match KeyboardWindow::new() {
@@ -90,18 +153,21 @@ fn main() {
     };
     let mut keyboard = Keyboard::new();
 
+    let game_settings = settings.clone();
     let mut engine = Engine::new(settings);
     let mut context = Context::default();
     // Prime the engine as disconnected so buttons already held at startup are ignored.
     let _ = engine.step(None, &context, 0.0);
 
     let mut last_tick = Instant::now();
+    let mut next_foreground_check = last_tick;
     let mut was_connected = false;
     let mut input_error_reported = false;
     let debug = env::var_os("PADGLIDE_DEBUG").is_some();
+    let self_exe = current_exe_name();
     let mut last_pressed = Default::default();
 
-    loop {
+    'main_loop: loop {
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f32();
         last_tick = now;
@@ -122,6 +188,55 @@ fn main() {
         if debug && pressed != last_pressed {
             println!("Buttons: {pressed:?}");
             last_pressed = pressed;
+        }
+
+        if now >= next_foreground_check {
+            next_foreground_check = now + FOREGROUND_CHECK_INTERVAL;
+            if let Some(fg) = foreground_window()
+                && !self_exe
+                    .as_deref()
+                    .is_some_and(|exe| fg.exe.eq_ignore_ascii_case(exe))
+            {
+                let paused_by_game = rules::is_game(&fg, &game_settings);
+                if paused_by_game != context.paused_by_game {
+                    context.paused_by_game = paused_by_game;
+                    if paused_by_game {
+                        close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
+                    }
+                    if debug {
+                        println!(
+                            "Game pause: {}",
+                            if paused_by_game { "on" } else { "off" }
+                        );
+                    }
+                }
+            }
+        }
+
+        for event in tray.poll() {
+            match event {
+                TrayEvent::TogglePause => {
+                    let pause = !(context.paused_by_user || context.paused_by_game);
+                    set_user_pause(
+                        pause,
+                        &mut context,
+                        &focus,
+                        keyboard_window.as_mut(),
+                        debug,
+                    );
+                }
+                TrayEvent::OpenSettings => {
+                    if let Err(err) = process::Command::new("notepad.exe")
+                        .arg(&settings_path)
+                        .spawn()
+                    {
+                        let msg = format!("Failed to open settings: {err}");
+                        eprintln!("{msg}");
+                        tray.notify(&msg);
+                    }
+                }
+                TrayEvent::Exit => break 'main_loop,
+            }
         }
 
         while let Some(event) = focus.poll() {
@@ -151,13 +266,13 @@ fn main() {
             }
             match cmd {
                 Command::TogglePause => {
-                    context.paused_by_user = !context.paused_by_user;
-                    if context.paused_by_user {
-                        println!("Paused");
-                        close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
-                    } else {
-                        println!("Resumed");
-                    }
+                    set_user_pause(
+                        !context.paused_by_user,
+                        &mut context,
+                        &focus,
+                        keyboard_window.as_mut(),
+                        debug,
+                    );
                 }
                 Command::CheckTextField => {
                     if let Some(pos) = input::cursor_position() {
@@ -184,6 +299,15 @@ fn main() {
             }
         }
 
+        let tray_state = if !connected {
+            TrayState::NoGamepad
+        } else if context.paused_by_user || context.paused_by_game {
+            TrayState::Paused
+        } else {
+            TrayState::Active
+        };
+        tray.set_state(tray_state);
+
         if let Some(win) = keyboard_window.as_mut() {
             for (row, col) in win.pump() {
                 let output = keyboard.press(row, col);
@@ -194,4 +318,12 @@ fn main() {
 
         thread::sleep(LOOP_SLEEP);
     }
+
+    for cmd in engine.step(None, &context, 0.0) {
+        if debug && !matches!(cmd, Command::MovePointer { .. } | Command::Scroll { .. }) {
+            println!("Command: {cmd:?}");
+        }
+        report_input(input::apply(&cmd), &mut input_error_reported);
+    }
+    close_keyboard(&mut context, &focus, keyboard_window.as_mut(), debug);
 }
